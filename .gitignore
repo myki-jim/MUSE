@@ -12,6 +12,19 @@ dist
 dist-ssr
 *.local
 
+# Video and media files
+*.mov
+*.mp4
+*.avi
+*.mkv
+*.flv
+*.wmv
+*.m4v
+*.webm
+
+# Screenshots
+docs/screenshots/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

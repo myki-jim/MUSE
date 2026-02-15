@@ -41,6 +41,13 @@ export interface CompanyProfile {
   finnhubIndustry?: string;
 }
 
+export interface SymbolSearchResult {
+  description: string;
+  displaySymbol: string;
+  symbol: string;
+  type: string;
+}
+
 const cache = {
   quotes: new Map<string, {data: Quote; ts: number}>(),
   candles: new Map<string, {data: number[]; ts: number}>(),
@@ -129,4 +136,16 @@ export const fetchMarketStatus = async () => {
   const day = now.getDay();
   const hour = now.getUTCHours();
   return day >= 1 && day <= 5 && hour >= 13 && hour < 20;
+};
+
+export const fetchSymbolSearch = async (query: string, limit = 12): Promise<SymbolSearchResult[]> => {
+  const q = query.trim();
+  if (!q) return [];
+  const data = await safeFetchJson<{ count?: number; result?: SymbolSearchResult[] }>(
+    `${BASE_URL}/search?q=${encodeURIComponent(q)}`,
+  );
+  if (!data?.result || !Array.isArray(data.result)) return [];
+  return data.result
+    .filter((r) => r && r.symbol)
+    .slice(0, limit);
 };

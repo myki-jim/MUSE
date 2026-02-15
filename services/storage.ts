@@ -24,4 +24,7 @@ export const STORAGE_KEYS = {
   newsCache: 'muse_news_cache_v1',
   newsCacheMeta: 'muse_news_cache_meta_v1',
   overviewInsights: 'muse_overview_ai_insights_v1',
+  reportDraft: 'muse_report_draft_v1',
+  reportHistory: 'muse_report_history_v1',
+  strategyOpsLogs: 'muse_strategy_ops_logs_v1',
 };

@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { HashRouter as Router, Routes, Route, NavLink, useLocation } from 'react-router-dom';
-import { LayoutDashboard, LineChart, BrainCircuit, Bell, FileText, Activity, Search, Bell as BellIcon, Settings, User, Star, Briefcase } from 'lucide-react';
+import { LayoutDashboard, LineChart, BrainCircuit, Bell, FileText, Activity, Search, Bell as BellIcon, Settings, User, Star, Briefcase, ScrollText } from 'lucide-react';
 import Overview from './pages/Overview';
 import Insights from './pages/Insights';
 import Agent from './pages/Agent';
@@ -9,6 +9,8 @@ import Reports from './pages/Reports';
 import FinancialBoard from './pages/FinancialBoard';
 import Watchlist from './pages/Watchlist';
 import Portfolio from './pages/Portfolio';
+import OperationLogs from './pages/OperationLogs';
+import PptDemo from './pages/PptDemo';
 import { startGlobalEngine, stopGlobalEngine } from './services/globalEngine';
 
 const SidebarItem = ({ to, icon: Icon, label }: { to: string; icon: any; label: string }) => (
@@ -29,6 +31,7 @@ const SidebarItem = ({ to, icon: Icon, label }: { to: string; icon: any; label: 
 
 const Layout = ({ children }: { children?: React.ReactNode }) => {
   const location = useLocation();
+  const isPptMode = location.pathname === '/ppt';
   const getPageTitle = () => {
     switch (location.pathname) {
       case '/': return '控制中心';
@@ -39,9 +42,14 @@ const Layout = ({ children }: { children?: React.ReactNode }) => {
       case '/agent': return '投资助手';
       case '/alerts': return '风险预警';
       case '/reports': return '报告配置';
+      case '/ops-logs': return '操作日志';
       default: return 'Muse Engine';
     }
   };
+
+  if (isPptMode) {
+    return <div className="h-screen w-screen overflow-hidden bg-background text-slate-100">{children}</div>;
+  }
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-slate-100">
@@ -66,6 +74,7 @@ const Layout = ({ children }: { children?: React.ReactNode }) => {
           <SidebarItem to="/agent" icon={BrainCircuit} label="智能助手" />
           <SidebarItem to="/alerts" icon={Bell} label="预警中心" />
           <SidebarItem to="/reports" icon={FileText} label="报告生成" />
+          <SidebarItem to="/ops-logs" icon={ScrollText} label="操作日志" />
         </nav>
 
         <div className="p-4 mt-auto space-y-3 border-t border-slate-800">
@@ -131,6 +140,8 @@ const App = () => {
           <Route path="/agent" element={<Agent />} />
           <Route path="/alerts" element={<Alerts />} />
           <Route path="/reports" element={<Reports />} />
+          <Route path="/ops-logs" element={<OperationLogs />} />
+          <Route path="/ppt" element={<PptDemo />} />
         </Routes>
       </Layout>
     </Router>

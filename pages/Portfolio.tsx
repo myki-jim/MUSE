@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { ArrowUp, ArrowDown, Wallet, PieChart, Download, Plus, RefreshCw, MoreHorizontal } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowUp, ArrowDown, Wallet, PieChart, Download, RefreshCw, MoreHorizontal, Search, Sparkles } from 'lucide-react';
 import { AreaChart, Area, ResponsiveContainer } from 'recharts';
-import { fetchQuote, fetchDailyCloseSeries } from '../services/finnhub';
+import { fetchDailyCloseSeries, fetchQuote, fetchSymbolSearch, SymbolSearchResult } from '../services/finnhub';
 import { storage, STORAGE_KEYS } from '../services/storage';
 
 interface HoldingConfig {
@@ -9,6 +9,9 @@ interface HoldingConfig {
   name: string;
   shares: number;
   avgCost: number;
+  purchaseDate?: string;
+  targetWeight?: number;
+  note?: string;
 }
 
 interface Holding extends HoldingConfig {
@@ -31,6 +34,15 @@ const defaultHoldings: HoldingConfig[] = [
   { symbol: 'INTC', name: 'Intel Corp.', shares: 1000, avgCost: 45.2 },
 ];
 
+const recommendedSymbols = [
+  { symbol: 'SPY', name: 'SPDR S&P 500 ETF' },
+  { symbol: 'QQQ', name: 'Invesco QQQ Trust' },
+  { symbol: 'VTI', name: 'Vanguard Total Stock Market ETF' },
+  { symbol: 'XLF', name: 'Financial Select Sector SPDR' },
+  { symbol: 'XLV', name: 'Health Care Select Sector SPDR' },
+  { symbol: 'TLT', name: 'iShares 20+ Year Treasury Bond ETF' },
+];
+
 const toTrend = (closes: number[]) => closes.map((c) => ({ value: c }));
 
 const calcAiScore = (dayChangePercent: number, closes: number[]) => {
@@ -46,6 +58,7 @@ const Portfolio = () => {
   const [holdingsConfig, setHoldingsConfig] = useState<HoldingConfig[]>(() =>
     storage.get<HoldingConfig[]>(STORAGE_KEYS.holdings, defaultHoldings),
   );
+  const [editDrafts, setEditDrafts] = useState<Record<string, { shares: string; avgCost: string }>>({});
 
   const [holdings, setHoldings] = useState<Holding[]>([]);
   const [totalAssets, setTotalAssets] = useState(0);
@@ -55,9 +68,49 @@ const Portfolio = () => {
   const [totalGainPercent, setTotalGainPercent] = useState(0);
   const [loading, setLoading] = useState(true);
 
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState<SymbolSearchResult[]>([]);
+  const [addingSymbol, setAddingSymbol] = useState<string>('');
+  const [menuSymbol, setMenuSymbol] = useState<string | null>(null);
+  const [manageDraft, setManageDraft] = useState<{
+    symbol: string;
+    name: string;
+    shares: string;
+    avgCost: string;
+    purchaseDate: string;
+    targetWeight: string;
+    note: string;
+  } | null>(null);
+
   useEffect(() => {
     storage.set(STORAGE_KEYS.holdings, holdingsConfig);
+    const nextDrafts: Record<string, { shares: string; avgCost: string }> = {};
+    for (const h of holdingsConfig) {
+      nextDrafts[h.symbol] = { shares: String(h.shares), avgCost: String(h.avgCost) };
+    }
+    setEditDrafts(nextDrafts);
   }, [holdingsConfig]);
+
+  const holdingSet = useMemo(() => new Set(holdingsConfig.map((h) => h.symbol)), [holdingsConfig]);
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      setSearching(true);
+      try {
+        const result = await fetchSymbolSearch(q, 12);
+        setSearchResults(result);
+      } finally {
+        setSearching(false);
+      }
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   const fetchPortfolioData = async () => {
     setLoading(true);
@@ -114,6 +167,94 @@ const Portfolio = () => {
     fetchPortfolioData();
   }, [holdingsConfig]);
 
+  const updateDraft = (symbol: string, key: 'shares' | 'avgCost', value: string) => {
+    setEditDrafts((prev) => ({
+      ...prev,
+      [symbol]: {
+        shares: prev[symbol]?.shares ?? '',
+        avgCost: prev[symbol]?.avgCost ?? '',
+        [key]: value,
+      },
+    }));
+  };
+
+  const commitDraft = (symbol: string) => {
+    const draft = editDrafts[symbol];
+    if (!draft) return;
+    const shares = Number(draft.shares);
+    const avgCost = Number(draft.avgCost);
+    if (!Number.isFinite(shares) || shares <= 0 || !Number.isFinite(avgCost) || avgCost <= 0) return;
+    setHoldingsConfig((prev) =>
+      prev.map((h) => (h.symbol === symbol ? { ...h, shares: Math.round(shares), avgCost: Number(avgCost.toFixed(4)) } : h)),
+    );
+  };
+
+  const addHoldingBySymbol = async (symbol: string, name?: string) => {
+    const key = symbol.toUpperCase();
+    if (holdingSet.has(key)) return;
+    setAddingSymbol(key);
+    try {
+      const q = await fetchQuote(key);
+      const px = q?.c && q.c > 0 ? q.c : 100;
+      setHoldingsConfig((prev) => [
+        ...prev,
+        {
+          symbol: key,
+          name: name || key,
+          shares: 10,
+          avgCost: Number(px.toFixed(2)),
+          purchaseDate: new Date().toISOString().slice(0, 10),
+          targetWeight: 0,
+          note: '',
+        },
+      ]);
+      setSearchQuery('');
+      setSearchResults([]);
+    } finally {
+      setAddingSymbol('');
+    }
+  };
+
+  const openManagePanel = (symbol: string) => {
+    const row = holdingsConfig.find((h) => h.symbol === symbol);
+    if (!row) return;
+    setManageDraft({
+      symbol: row.symbol,
+      name: row.name,
+      shares: String(row.shares),
+      avgCost: String(row.avgCost),
+      purchaseDate: row.purchaseDate || '',
+      targetWeight: String(row.targetWeight ?? 0),
+      note: row.note || '',
+    });
+  };
+
+  const saveManagePanel = () => {
+    if (!manageDraft) return;
+    const shares = Number(manageDraft.shares);
+    const avgCost = Number(manageDraft.avgCost);
+    const targetWeight = Number(manageDraft.targetWeight || 0);
+    if (!Number.isFinite(shares) || shares <= 0) return;
+    if (!Number.isFinite(avgCost) || avgCost <= 0) return;
+    const safeTarget = Number.isFinite(targetWeight) ? Math.max(0, Math.min(100, Number(targetWeight.toFixed(2)))) : 0;
+
+    setHoldingsConfig((prev) =>
+      prev.map((h) =>
+        h.symbol === manageDraft.symbol
+          ? {
+              ...h,
+              shares: Math.round(shares),
+              avgCost: Number(avgCost.toFixed(4)),
+              purchaseDate: manageDraft.purchaseDate || '',
+              targetWeight: safeTarget,
+              note: manageDraft.note || '',
+            }
+          : h,
+      ),
+    );
+    setManageDraft(null);
+  };
+
   return (
     <div className="space-y-6 max-w-[1920px] mx-auto">
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -169,15 +310,69 @@ const Portfolio = () => {
             <h2 className="text-2xl font-bold text-white tracking-tight">{holdingsConfig.length}</h2>
           </div>
           <div className="flex gap-2 mt-2">
-            <button className="flex-1 bg-primary hover:bg-blue-600 text-white py-2 rounded-lg text-xs font-bold transition-all shadow-lg shadow-primary/20 flex items-center justify-center gap-2" onClick={() => {
-              const newHolding: HoldingConfig = { symbol: 'SPY', name: 'SPDR S&P 500 ETF', shares: 10, avgCost: 500 };
-              setHoldingsConfig((prev) => [...prev, newHolding]);
-            }}>
-              <Plus size={14} /> 添加 SPY
-            </button>
             <button className="flex-1 bg-slate-800 hover:bg-slate-700 text-white py-2 rounded-lg text-xs font-bold transition-all border border-slate-700 flex items-center justify-center gap-2" onClick={fetchPortfolioData}>
               <RefreshCw size={14} /> 刷新
             </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-surface border border-slate-700 rounded-xl p-4 shadow-sm space-y-4">
+        <div className="flex items-center gap-2 text-white font-bold">
+          <Sparkles size={16} className="text-primary" />
+          新增持仓（推荐 + 搜索）
+        </div>
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <div className="bg-slate-900/60 border border-slate-700 rounded-lg p-3">
+            <p className="text-xs text-slate-400 mb-2">推荐标的</p>
+            <div className="flex flex-wrap gap-2">
+              {recommendedSymbols.map((item) => (
+                <button
+                  key={item.symbol}
+                  onClick={() => addHoldingBySymbol(item.symbol, item.name)}
+                  disabled={holdingSet.has(item.symbol) || addingSymbol === item.symbol}
+                  className="px-2.5 py-1.5 text-xs rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-45"
+                >
+                  {item.symbol} · {holdingSet.has(item.symbol) ? '已持有' : '添加'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="bg-slate-900/60 border border-slate-700 rounded-lg p-3">
+            <p className="text-xs text-slate-400 mb-2">搜索接口（Finnhub /search）</p>
+            <div className="relative">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="输入代码或名称，例如 TSLA / Tesla"
+                className="w-full bg-slate-800 border border-slate-700 rounded-lg pl-9 pr-3 py-2 text-sm text-white outline-none focus:border-primary"
+              />
+            </div>
+            <div className="mt-2 max-h-44 overflow-y-auto space-y-1">
+              {searching ? <div className="text-xs text-slate-500">搜索中...</div> : null}
+              {!searching && searchQuery.trim() && searchResults.length === 0 ? <div className="text-xs text-slate-500">无结果</div> : null}
+              {searchResults.map((r) => {
+                const symbol = (r.symbol || r.displaySymbol || '').toUpperCase();
+                const existed = holdingSet.has(symbol);
+                return (
+                  <div key={`${symbol}-${r.description}`} className="flex items-center justify-between gap-3 px-2 py-2 rounded bg-slate-800 border border-slate-700">
+                    <div className="min-w-0">
+                      <div className="text-xs text-white font-semibold truncate">{symbol} · {r.description}</div>
+                      <div className="text-[10px] text-slate-500">{r.type || 'stock'}</div>
+                    </div>
+                    <button
+                      onClick={() => addHoldingBySymbol(symbol, r.description)}
+                      disabled={existed || addingSymbol === symbol}
+                      className="px-2 py-1 text-[11px] rounded bg-primary text-white disabled:opacity-50"
+                    >
+                      {existed ? '已持有' : addingSymbol === symbol ? '添加中' : '添加'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>
@@ -187,7 +382,7 @@ const Portfolio = () => {
           <div className="flex items-center gap-4">
             <h3 className="text-lg font-bold text-white flex items-center gap-2">
               <PieChart size={18} className="text-slate-400" />
-              持仓明细
+              持仓明细（可编辑）
             </h3>
             <button onClick={fetchPortfolioData} disabled={loading} className={`flex items-center gap-2 px-3 py-1.5 bg-slate-800 text-slate-300 text-xs font-bold rounded-lg border border-slate-700 hover:text-white hover:border-slate-500 transition-all ${loading ? 'opacity-50' : ''}`}>
               <RefreshCw size={12} className={loading ? 'animate-spin' : ''} /> 刷新数据
@@ -210,7 +405,8 @@ const Portfolio = () => {
                 <th className="px-6 py-4 sticky left-0 bg-slate-900/95 z-10">资产 (Asset)</th>
                 <th className="px-6 py-4 text-right">现价 (Price)</th>
                 <th className="px-6 py-4 w-32">趋势 (30D)</th>
-                <th className="px-6 py-4 text-right">持仓/成本 (Pos/Avg)</th>
+                <th className="px-6 py-4 text-right">股数</th>
+                <th className="px-6 py-4 text-right">成本价</th>
                 <th className="px-6 py-4 text-right">市值 (Value)</th>
                 <th className="px-6 py-4 text-right">日盈亏 (Day P&L)</th>
                 <th className="px-6 py-4 text-right">持有盈亏 (Total P&L)</th>
@@ -226,17 +422,21 @@ const Portfolio = () => {
                 const dayColor = isDayPositive ? 'text-accent' : 'text-danger';
                 const totalColor = isTotalPositive ? 'text-accent' : 'text-danger';
                 const chartColor = isDayPositive ? '#10b981' : '#ef4444';
+                const draft = editDrafts[stock.symbol] || { shares: String(stock.shares), avgCost: String(stock.avgCost) };
 
                 return (
-                  <tr key={stock.symbol} onClick={() => window.open(`https://finance.yahoo.com/quote/${stock.symbol}`, '_blank')} className="hover:bg-slate-800/50 transition-colors group cursor-pointer">
+                  <tr key={stock.symbol} className="hover:bg-slate-800/50 transition-colors group">
                     <td className="px-6 py-4 sticky left-0 bg-slate-900/95 group-hover:bg-slate-800 transition-colors z-10 border-r border-slate-800/50">
                       <div className="flex items-center gap-3">
                         <div className="w-8 h-8 rounded bg-slate-800 flex items-center justify-center font-bold text-[10px] text-white border border-slate-700">
                           {stock.symbol[0]}
                         </div>
                         <div>
-                          <div className="font-bold text-white text-sm">{stock.symbol}</div>
+                          <a href={`https://finance.yahoo.com/quote/${stock.symbol}`} target="_blank" rel="noreferrer" className="font-bold text-white text-sm hover:text-primary">{stock.symbol}</a>
                           <div className="text-xs text-slate-500 truncate w-24">{stock.name}</div>
+                          <div className="text-[10px] text-slate-500 truncate w-28">
+                            {stock.purchaseDate ? `购入 ${stock.purchaseDate}` : '购入日期未设置'}
+                          </div>
                         </div>
                       </div>
                     </td>
@@ -253,8 +453,26 @@ const Portfolio = () => {
                       </div>
                     </td>
                     <td className="px-6 py-4 text-right">
-                      <div className="font-mono text-white text-sm">{stock.shares}</div>
-                      <div className="text-xs text-slate-500">Avg: ${stock.avgCost.toFixed(2)}</div>
+                      <input
+                        value={draft.shares}
+                        onChange={(e) => updateDraft(stock.symbol, 'shares', e.target.value.replace(/[^\d]/g, ''))}
+                        onBlur={() => commitDraft(stock.symbol)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') commitDraft(stock.symbol);
+                        }}
+                        className="w-20 ml-auto text-right bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-white"
+                      />
+                    </td>
+                    <td className="px-6 py-4 text-right">
+                      <input
+                        value={draft.avgCost}
+                        onChange={(e) => updateDraft(stock.symbol, 'avgCost', e.target.value.replace(/[^\d.]/g, ''))}
+                        onBlur={() => commitDraft(stock.symbol)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') commitDraft(stock.symbol);
+                        }}
+                        className="w-24 ml-auto text-right bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm text-white"
+                      />
                     </td>
                     <td className="px-6 py-4 text-right">
                       <div className="font-mono font-bold text-white">${stock.marketValue.toLocaleString(undefined, { maximumFractionDigits: 0 })}</div>
@@ -279,12 +497,49 @@ const Portfolio = () => {
                       </span>
                     </td>
                     <td className="px-6 py-4 text-right">
+                      <div className="relative inline-block">
                       <button className="text-slate-500 hover:text-white transition-colors" onClick={(e) => {
                         e.stopPropagation();
-                        setHoldingsConfig((prev) => prev.filter((h) => h.symbol !== stock.symbol));
+                        setMenuSymbol((prev) => (prev === stock.symbol ? null : stock.symbol));
                       }}>
                         <MoreHorizontal size={16} />
                       </button>
+                      {menuSymbol === stock.symbol ? (
+                        <div className="absolute right-0 mt-2 w-40 bg-slate-900 border border-slate-700 rounded-lg shadow-2xl z-20 overflow-hidden">
+                          <button
+                            className="w-full text-left px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+                            onClick={() => {
+                              setMenuSymbol(null);
+                              openManagePanel(stock.symbol);
+                            }}
+                          >
+                            仓位管理
+                          </button>
+                          <button
+                            className="w-full text-left px-3 py-2 text-xs text-slate-200 hover:bg-slate-800"
+                            onClick={() => {
+                              setMenuSymbol(null);
+                              setHoldingsConfig((prev) =>
+                                prev.map((h) =>
+                                  h.symbol === stock.symbol ? { ...h, purchaseDate: new Date().toISOString().slice(0, 10) } : h,
+                                ),
+                              );
+                            }}
+                          >
+                            购入日期设为今天
+                          </button>
+                          <button
+                            className="w-full text-left px-3 py-2 text-xs text-danger hover:bg-slate-800"
+                            onClick={() => {
+                              setMenuSymbol(null);
+                              setHoldingsConfig((prev) => prev.filter((h) => h.symbol !== stock.symbol));
+                            }}
+                          >
+                            删除持仓
+                          </button>
+                        </div>
+                      ) : null}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -293,6 +548,70 @@ const Portfolio = () => {
           </table>
         </div>
       </div>
+
+      {manageDraft ? (
+        <div className="fixed inset-0 bg-black/45 backdrop-blur-sm z-40 flex items-center justify-center p-4">
+          <div className="w-full max-w-xl bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-700">
+              <h4 className="text-white font-bold">仓位管理 · {manageDraft.symbol}</h4>
+              <p className="text-xs text-slate-500 mt-1">{manageDraft.name}</p>
+            </div>
+            <div className="p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+              <label className="text-xs text-slate-400">
+                股数
+                <input
+                  value={manageDraft.shares}
+                  onChange={(e) => setManageDraft((p) => (p ? { ...p, shares: e.target.value.replace(/[^\d]/g, '') } : p))}
+                  className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                />
+              </label>
+              <label className="text-xs text-slate-400">
+                成本价
+                <input
+                  value={manageDraft.avgCost}
+                  onChange={(e) => setManageDraft((p) => (p ? { ...p, avgCost: e.target.value.replace(/[^\d.]/g, '') } : p))}
+                  className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                />
+              </label>
+              <label className="text-xs text-slate-400">
+                购入日期
+                <input
+                  type="date"
+                  value={manageDraft.purchaseDate}
+                  onChange={(e) => setManageDraft((p) => (p ? { ...p, purchaseDate: e.target.value } : p))}
+                  className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                />
+              </label>
+              <label className="text-xs text-slate-400">
+                目标仓位(%)
+                <input
+                  value={manageDraft.targetWeight}
+                  onChange={(e) => setManageDraft((p) => (p ? { ...p, targetWeight: e.target.value.replace(/[^\d.]/g, '') } : p))}
+                  className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                />
+              </label>
+              <label className="md:col-span-2 text-xs text-slate-400">
+                备注
+                <textarea
+                  value={manageDraft.note}
+                  onChange={(e) => setManageDraft((p) => (p ? { ...p, note: e.target.value } : p))}
+                  rows={3}
+                  className="mt-1 w-full bg-slate-800 border border-slate-700 rounded px-3 py-2 text-sm text-white resize-none"
+                  placeholder="例如：分批建仓，回撤加仓..."
+                />
+              </label>
+            </div>
+            <div className="px-5 py-4 border-t border-slate-700 flex justify-end gap-2">
+              <button className="px-4 py-2 text-sm rounded border border-slate-700 text-slate-300 hover:bg-slate-800" onClick={() => setManageDraft(null)}>
+                取消
+              </button>
+              <button className="px-4 py-2 text-sm rounded bg-primary text-white hover:bg-blue-600" onClick={saveManagePanel}>
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 };

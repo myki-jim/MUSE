@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Plus,
   MessageSquare,
-  Shield,
-  PieChart,
   Share,
   Download,
   Send,
@@ -15,13 +13,17 @@ import {
   Trash2,
   ChevronDown,
   ChevronRight,
+  AlertTriangle,
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import StreamParagraph from '../components/StreamParagraph';
 import { fetchDailyCloseSeries, fetchQuotes } from '../services/finnhub';
 import { storage, STORAGE_KEYS } from '../services/storage';
 import { chatWithSiliconFlow, isAiConfigured, streamChatWithSiliconFlow } from '../services/ai';
 import { getRelevantCachedNews, syncNewsCache } from '../services/newsCache';
+import { sendReportMail } from '../services/reportMail';
+import { appendOperationLog, executeStrategyRows, StrategyRow } from '../services/strategyExecution';
 
 interface HoldingConfig {
   symbol: string;
@@ -36,6 +38,7 @@ interface Msg {
   text: string;
   reasoning?: string;
   pending?: boolean;
+  strategyRows?: SuggestionRow[];
 }
 
 interface SuggestionRow {
@@ -70,6 +73,19 @@ interface AiStructuredResult {
 
 type UserIntent = 'analysis' | 'chat';
 
+interface Conversation {
+  id: string;
+  title: string;
+  messages: Msg[];
+  updatedAt: number;
+}
+
+interface PendingExecution {
+  mode: 'single' | 'all';
+  sourceMessageId: string;
+  rows: SuggestionRow[];
+}
+
 const defaultHoldings: HoldingConfig[] = [
   { symbol: 'NVDA', name: 'NVIDIA Corp.', shares: 150, avgCost: 420.5 },
   { symbol: 'MSFT', name: 'Microsoft Corp.', shares: 200, avgCost: 310.2 },
@@ -79,8 +95,11 @@ const defaultHoldings: HoldingConfig[] = [
   { symbol: 'INTC', name: 'Intel Corp.', shares: 1000, avgCost: 45.2 },
 ];
 
-const CHAT_KEY = 'muse_agent_chat_v4';
+const LEGACY_CHAT_KEY = 'muse_agent_chat_v4';
+const CONVERSATIONS_KEY = 'muse_agent_conversations_v1';
+const ACTIVE_CONVERSATION_KEY = 'muse_agent_active_conversation_v1';
 const THOUGHT_EXPANDED_KEY = 'muse_agent_thought_expanded_v1';
+const EXECUTION_EMAIL = 'myki.jim@gmail.com';
 
 const ANALYSIS_SYSTEM_PROMPT = `你是买方投研助手。必须只输出 JSON（不要 markdown 代码块，不要额外说明），结构如下：
 {
@@ -119,6 +138,8 @@ const quickPrompts = [
 ];
 
 const makeId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+const randomCaptcha = () => Math.random().toString(36).slice(2, 7).toUpperCase();
+const randomCode = () => Math.floor(100000 + Math.random() * 900000).toString();
 
 const normalizeMessages = (raw: any[]): Msg[] =>
   raw.map((m) => ({
@@ -126,8 +147,16 @@ const normalizeMessages = (raw: any[]): Msg[] =>
     role: m.role,
     text: m.text || '',
     reasoning: m.reasoning,
+    strategyRows: Array.isArray(m.strategyRows) ? m.strategyRows : [],
     pending: false,
   }));
+
+const createBlankConversation = (): Conversation => ({
+  id: makeId(),
+  title: '空白对话',
+  messages: [],
+  updatedAt: Date.now(),
+});
 
 const analysisIntentPattern = /(持仓|仓位|风险|再平衡|调仓|组合|行情|新闻|引用|策略|波动|回撤|资产|美股|股票|etf|alpha|beta)/i;
 
@@ -177,40 +206,205 @@ const toSuggestionRows = (strategy: AiStructuredResult['strategy']): SuggestionR
     .filter((s) => s.symbol && Number.isFinite(s.current) && Number.isFinite(s.target));
 };
 
-const StreamingChars: React.FC<{ text: string }> = ({ text }) => {
-  const chars = Array.from(text || '');
-  return (
-    <span className="_streamWrap">
-      {chars.map((ch, idx) => (
-        <span key={`${idx}-${ch}`} className="_fadeIn" style={{ animationDelay: `${Math.min(idx * 12, 700)}ms` }}>
-          {ch === ' ' ? '\u00A0' : ch}
-        </span>
-      ))}
-    </span>
-  );
-};
-
 const Agent = () => {
-  const [chat, setChat] = useState<Msg[]>(() => normalizeMessages(storage.get<any[]>(CHAT_KEY, [])));
+  const [conversations, setConversations] = useState<Conversation[]>(() => {
+    const stored = storage.get<Conversation[]>(CONVERSATIONS_KEY, []);
+    if (Array.isArray(stored) && stored.length) {
+      return stored.map((c) => ({
+        ...c,
+        messages: normalizeMessages(c.messages || []),
+        updatedAt: c.updatedAt || Date.now(),
+      }));
+    }
+    const legacy = normalizeMessages(storage.get<any[]>(LEGACY_CHAT_KEY, []));
+    if (legacy.length) {
+      return [
+        {
+          id: makeId(),
+          title: legacy.find((m) => m.role === 'user')?.text?.slice(0, 16) || '历史对话',
+          messages: legacy,
+          updatedAt: Date.now(),
+        },
+      ];
+    }
+    return [createBlankConversation()];
+  });
+  const [activeConversationId, setActiveConversationId] = useState<string>(() =>
+    storage.get<string>(ACTIVE_CONVERSATION_KEY, ''),
+  );
   const [input, setInput] = useState('');
-  const [rows, setRows] = useState<SuggestionRow[]>([]);
   const [concentration, setConcentration] = useState(0);
   const [portfolioValue, setPortfolioValue] = useState(0);
   const [isLoadingAi, setIsLoadingAi] = useState(false);
   const [dataQuality, setDataQuality] = useState({ valid: 0, total: 0, updatedAt: '' });
   const [thoughtExpanded, setThoughtExpanded] = useState<boolean>(() => storage.get<boolean>(THOUGHT_EXPANDED_KEY, false));
   const [newsCount, setNewsCount] = useState(0);
+  const [pendingExecution, setPendingExecution] = useState<PendingExecution | null>(null);
+  const [riskAccepted, setRiskAccepted] = useState(false);
+  const [captcha, setCaptcha] = useState(randomCaptcha());
+  const [captchaInput, setCaptchaInput] = useState('');
+  const [mathA, setMathA] = useState(0);
+  const [mathB, setMathB] = useState(0);
+  const [mathInput, setMathInput] = useState('');
+  const [emailCode, setEmailCode] = useState('');
+  const [emailInput, setEmailInput] = useState('');
+  const [sendingCode, setSendingCode] = useState(false);
+  const [executingStrategy, setExecutingStrategy] = useState(false);
+  const [executionError, setExecutionError] = useState('');
+
+  const activeConversation = useMemo(() => {
+    const found = conversations.find((c) => c.id === activeConversationId);
+    return found || conversations[0] || { id: '', title: '空白对话', messages: [], updatedAt: 0 };
+  }, [conversations, activeConversationId]);
+  const chat = activeConversation.messages;
+
+  const resetExecutionChecks = () => {
+    setRiskAccepted(false);
+    setCaptcha(randomCaptcha());
+    setCaptchaInput('');
+    const a = Math.floor(Math.random() * 9) + 1;
+    const b = Math.floor(Math.random() * 9) + 1;
+    setMathA(a);
+    setMathB(b);
+    setMathInput('');
+    setEmailCode('');
+    setEmailInput('');
+    setExecutionError('');
+  };
 
   useEffect(() => {
-    storage.set(CHAT_KEY, chat);
-  }, [chat]);
+    if (!conversations.length) {
+      const one = createBlankConversation();
+      setConversations([one]);
+      setActiveConversationId(one.id);
+      return;
+    }
+    const hasActive = conversations.some((c) => c.id === activeConversationId);
+    if (!hasActive) {
+      setActiveConversationId(conversations[0].id);
+    }
+  }, [conversations, activeConversationId]);
+
+  useEffect(() => {
+    storage.set(CONVERSATIONS_KEY, conversations);
+  }, [conversations]);
+
+  useEffect(() => {
+    storage.set(ACTIVE_CONVERSATION_KEY, activeConversationId);
+  }, [activeConversationId]);
 
   useEffect(() => {
     storage.set(THOUGHT_EXPANDED_KEY, thoughtExpanded);
   }, [thoughtExpanded]);
 
+  const updateActiveConversationMessages = (updater: (messages: Msg[]) => Msg[]) => {
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              messages: updater(c.messages),
+              updatedAt: Date.now(),
+            }
+          : c,
+      ),
+    );
+  };
+
   const updateAssistantMessage = (id: string, updater: (msg: Msg) => Msg) => {
-    setChat((prev) => prev.map((m) => (m.id === id ? updater(m) : m)));
+    updateActiveConversationMessages((prev) => prev.map((m) => (m.id === id ? updater(m) : m)));
+  };
+
+  const openExecutionModal = (mode: 'single' | 'all', sourceMessageId: string, rows: SuggestionRow[]) => {
+    if (!rows.length) return;
+    resetExecutionChecks();
+    setPendingExecution({
+      mode,
+      sourceMessageId,
+      rows,
+    });
+  };
+
+  const sendEmailVerificationCode = async () => {
+    setSendingCode(true);
+    setExecutionError('');
+    try {
+      const code = randomCode();
+      await sendReportMail({
+        to: EXECUTION_EMAIL,
+        subject: '高风险操作验证码',
+        html: `<div style="font-family:Arial,sans-serif"><h3>MUSE 高风险操作验证码</h3><p>验证码：<b style="font-size:20px">${code}</b></p><p>5分钟内有效。若非本人操作请忽略。</p></div>`,
+      });
+      setEmailCode(code);
+    } catch (error) {
+      setExecutionError(error instanceof Error ? error.message : '验证码发送失败');
+    } finally {
+      setSendingCode(false);
+    }
+  };
+
+  const confirmExecution = async () => {
+    if (!pendingExecution) return;
+    setExecutionError('');
+
+    if (!riskAccepted) {
+      setExecutionError('请先勾选已知晓风险');
+      return;
+    }
+    if (captchaInput.trim().toUpperCase() !== captcha) {
+      setExecutionError('图形验证码不正确');
+      return;
+    }
+    if (Number(mathInput.trim()) !== mathA + mathB) {
+      setExecutionError('数学题答案不正确');
+      return;
+    }
+    if (!emailCode || emailInput.trim() !== emailCode) {
+      setExecutionError('邮箱验证码不正确');
+      return;
+    }
+
+    setExecutingStrategy(true);
+    try {
+      const result = await executeStrategyRows(
+        pendingExecution.rows.map(
+          (r): StrategyRow => ({
+            symbol: r.symbol,
+            current: r.current,
+            target: r.target,
+            action: r.action,
+            rationale: r.rationale,
+          }),
+        ),
+      );
+
+      appendOperationLog({
+        id: makeId(),
+        createdAt: Date.now(),
+        mode: pendingExecution.mode,
+        source: `conversation:${activeConversation.id}/message:${pendingExecution.sourceMessageId}`,
+        operatorEmail: EXECUTION_EMAIL,
+        warningsAccepted: true,
+        rows: pendingExecution.rows.map((r) => ({ ...r })),
+        changes: result.changes,
+        skipped: result.skipped,
+      });
+
+      updateActiveConversationMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: 'assistant',
+          text: `已执行策略（${pendingExecution.mode === 'all' ? '全部' : '单条'}）。变更 ${result.changes.length} 条，跳过 ${result.skipped.length} 条。详情请看“操作日志”页面。`,
+          strategyRows: [],
+        },
+      ]);
+      setPendingExecution(null);
+    } catch (error) {
+      setExecutionError(error instanceof Error ? error.message : '执行失败');
+    } finally {
+      setExecutingStrategy(false);
+    }
   };
 
   const collectRealtimeContext = async (onStatus?: (s: string) => void) => {
@@ -426,13 +620,13 @@ const Agent = () => {
     }
 
     const aiRows = toSuggestionRows(parsed.strategy);
-    if (aiRows.length) setRows(aiRows);
 
     updateAssistantMessage(assistantId, (m) => ({
       ...m,
       pending: false,
       text: parsed.assistant_markdown || 'AI 未返回正文。',
       reasoning: streamedReasoning || m.reasoning,
+      strategyRows: aiRows,
     }));
   };
 
@@ -441,11 +635,22 @@ const Agent = () => {
     const userId = makeId();
     const assistantId = makeId();
 
-    setChat((prev) => [
-      ...prev,
-      { id: userId, role: 'user', text: prompt },
-      { id: assistantId, role: 'assistant', text: '正在准备中...', reasoning: '', pending: true },
-    ]);
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === activeConversation.id
+          ? {
+              ...c,
+              title: c.messages.some((m) => m.role === 'user') ? c.title : prompt.slice(0, 18),
+              updatedAt: Date.now(),
+              messages: [
+                ...c.messages,
+                { id: userId, role: 'user', text: prompt },
+                { id: assistantId, role: 'assistant', text: '正在准备中...', reasoning: '', pending: true, strategyRows: [] },
+              ],
+            }
+          : c,
+      ),
+    );
 
     setIsLoadingAi(true);
     try {
@@ -483,15 +688,24 @@ const Agent = () => {
     <div className="flex h-[calc(100vh-100px)] gap-6 max-w-[1600px] mx-auto">
       <aside className="w-72 bg-surface rounded-xl border border-slate-700 flex flex-col hidden lg:flex">
         <div className="p-4 border-b border-slate-700 space-y-2">
-          <button className="w-full flex items-center justify-center gap-2 bg-primary hover:bg-blue-600 text-white rounded-lg py-3 text-sm font-bold transition-all shadow-lg shadow-primary/20" onClick={() => setChat([])}>
+          <button
+            className="w-full flex items-center justify-center gap-2 bg-primary hover:bg-blue-600 text-white rounded-lg py-3 text-sm font-bold transition-all shadow-lg shadow-primary/20"
+            onClick={() => {
+              const created = createBlankConversation();
+              setConversations((prev) => [created, ...prev]);
+              setActiveConversationId(created.id);
+            }}
+          >
             <Plus size={16} /> 新建空白对话
           </button>
           <button
             className="w-full flex items-center justify-center gap-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg py-2.5 text-sm font-bold transition-all border border-slate-700"
             onClick={() => {
-              setChat([]);
-              setRows([]);
-              localStorage.removeItem(CHAT_KEY);
+              const created = createBlankConversation();
+              setConversations([created]);
+              setActiveConversationId(created.id);
+              localStorage.removeItem(LEGACY_CHAT_KEY);
+              localStorage.removeItem(CONVERSATIONS_KEY);
             }}
           >
             <Trash2 size={14} /> 删除全部对话
@@ -513,14 +727,34 @@ const Agent = () => {
           <div>
             <p className="px-2 text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2">最近对话</p>
             <div className="space-y-1">
-              <div className="flex items-center gap-3 px-3 py-3 rounded-lg bg-primary/10 text-primary border border-primary/20 cursor-pointer">
-                <MessageSquare size={16} />
-                <span className="text-sm font-medium truncate">当前会话</span>
-              </div>
-              <div className="flex items-center gap-3 px-3 py-3 rounded-lg hover:bg-slate-800 text-slate-400 transition-colors cursor-pointer">
-                <Shield size={16} />
-                <span className="text-sm font-medium truncate">普通对话</span>
-              </div>
+              {conversations
+                .slice()
+                .sort((a, b) => b.updatedAt - a.updatedAt)
+                .map((c) => (
+                  <div
+                    key={c.id}
+                    className={`flex items-center justify-between gap-2 px-3 py-3 rounded-lg border cursor-pointer ${
+                      c.id === activeConversation.id
+                        ? 'bg-primary/10 text-primary border-primary/20'
+                        : 'hover:bg-slate-800 text-slate-400 border-transparent'
+                    }`}
+                    onClick={() => setActiveConversationId(c.id)}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <MessageSquare size={16} />
+                      <span className="text-sm font-medium truncate">{c.title || '空白对话'}</span>
+                    </div>
+                    <button
+                      className="text-slate-500 hover:text-white"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setConversations((prev) => prev.filter((x) => x.id !== c.id));
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
             </div>
           </div>
         </div>
@@ -574,14 +808,14 @@ const Agent = () => {
                 {m.role === 'user' ? (
                   <div className="flex items-start justify-between gap-3">
                     <p className="text-sm leading-relaxed">{m.text}</p>
-                    <button className="text-white/70 hover:text-white" onClick={() => setChat((prev) => prev.filter((x) => x.id !== m.id))}><Trash2 size={14} /></button>
+                    <button className="text-white/70 hover:text-white" onClick={() => updateActiveConversationMessages((prev) => prev.filter((x) => x.id !== m.id))}><Trash2 size={14} /></button>
                   </div>
                 ) : (
                   <>
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
                         <p className="text-xs font-bold text-slate-500 uppercase tracking-widest">Muse Agent</p>
-                        <button className="text-slate-500 hover:text-white" onClick={() => setChat((prev) => prev.filter((x) => x.id !== m.id))}><Trash2 size={14} /></button>
+                        <button className="text-slate-500 hover:text-white" onClick={() => updateActiveConversationMessages((prev) => prev.filter((x) => x.id !== m.id))}><Trash2 size={14} /></button>
                       </div>
 
                       {m.reasoning ? (
@@ -592,10 +826,12 @@ const Agent = () => {
                           </button>
                           {thoughtExpanded ? (
                             m.pending ? (
-                              <div className="mt-2 text-xs leading-relaxed text-slate-400"><StreamingChars text={m.reasoning} /></div>
+                              <div className="mt-2 text-xs leading-relaxed text-slate-400">
+                                <StreamParagraph text={m.reasoning || ''} isStreaming className="m-0" />
+                              </div>
                             ) : (
-                              <div className="mt-2 text-xs leading-relaxed text-slate-400 prose prose-invert prose-p:my-1 max-w-none md-content">
-                                <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.reasoning}</ReactMarkdown>
+                              <div className="mt-2 text-xs leading-relaxed text-slate-400 max-h-[34vh] overflow-y-auto pr-1 whitespace-pre-wrap">
+                                {m.reasoning}
                               </div>
                             )
                           ) : null}
@@ -603,9 +839,11 @@ const Agent = () => {
                       ) : null}
 
                       {m.pending ? (
-                        <div className="text-sm leading-relaxed text-slate-300"><StreamingChars text={m.text || 'AI 正在工作中...'} /></div>
+                        <div className="text-sm leading-relaxed text-slate-300">
+                          <StreamParagraph text={m.text || 'AI 正在工作中...'} isStreaming className="m-0" />
+                        </div>
                       ) : (
-                        <div className="text-sm leading-relaxed text-slate-300 prose prose-invert prose-p:my-1 max-w-none md-content">
+                        <div className="text-sm leading-relaxed text-slate-300 md-content">
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.text}</ReactMarkdown>
                         </div>
                       )}
@@ -614,7 +852,17 @@ const Agent = () => {
                     <div className="rounded-xl border border-slate-700 overflow-hidden bg-slate-900/50">
                       <div className="px-4 py-2 border-b border-slate-700 bg-slate-800 flex items-center justify-between">
                         <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">建议调整策略（AI 生成）</span>
-                        {isLoadingAi ? <RefreshCw size={12} className="animate-spin text-slate-500" /> : null}
+                        <div className="flex items-center gap-2">
+                          {(m.strategyRows || []).length > 0 ? (
+                            <button
+                              className="px-2 py-1 rounded bg-primary/20 text-primary text-[10px] border border-primary/30 hover:bg-primary/30"
+                              onClick={() => openExecutionModal('all', m.id, m.strategyRows || [])}
+                            >
+                              全部执行(实验)
+                            </button>
+                          ) : null}
+                          {isLoadingAi ? <RefreshCw size={12} className="animate-spin text-slate-500" /> : null}
+                        </div>
                       </div>
                       <table className="w-full text-left text-sm">
                         <thead className="bg-slate-800/50 text-slate-400 text-xs">
@@ -626,14 +874,31 @@ const Agent = () => {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-700 text-slate-300">
-                          {rows.map((r) => (
+                          {(m.strategyRows || []).map((r, idx) => (
                             <tr key={`${r.symbol}-${r.action}`}>
                               <td className="px-4 py-3 font-semibold text-white">{r.symbol}</td>
                               <td className="px-4 py-3">{r.current.toFixed(1)}%</td>
                               <td className="px-4 py-3 text-accent">{r.target.toFixed(1)}%</td>
-                              <td className="px-4 py-3 text-xs text-slate-400 italic">{r.action}</td>
+                              <td className="px-4 py-3 text-xs text-slate-400 italic">
+                                <div className="flex items-center gap-2">
+                                  <span>{r.action}</span>
+                                  <button
+                                    className="px-2 py-1 rounded bg-slate-800 border border-slate-600 text-[10px] text-slate-200 hover:bg-slate-700"
+                                    onClick={() => openExecutionModal('single', m.id, [m.strategyRows?.[idx] as SuggestionRow])}
+                                  >
+                                    执行
+                                  </button>
+                                </div>
+                              </td>
                             </tr>
                           ))}
+                          {(m.strategyRows || []).length === 0 ? (
+                            <tr>
+                              <td colSpan={4} className="px-4 py-4 text-xs text-slate-500">
+                                本条回复未生成可执行策略。
+                              </td>
+                            </tr>
+                          ) : null}
                         </tbody>
                       </table>
                     </div>
@@ -694,6 +959,93 @@ const Agent = () => {
           </div>
         </div>
       </div>
+
+      {pendingExecution ? (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-slate-900 border border-danger/40 rounded-xl overflow-hidden shadow-2xl">
+            <div className="px-5 py-4 border-b border-slate-700">
+              <div className="flex items-center gap-2 text-danger font-bold">
+                <AlertTriangle size={16} />
+                高风险操作确认（仅前端模拟）
+              </div>
+              <p className="text-xs text-slate-400 mt-2">
+                即将按 AI 建议调整本地持仓（{pendingExecution.mode === 'all' ? '全部策略' : '单条策略'}），此操作会直接覆盖浏览器本地仓位数据。
+              </p>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <label className="flex items-center gap-2 text-sm text-slate-300">
+                <input type="checkbox" checked={riskAccepted} onChange={(e) => setRiskAccepted(e.target.checked)} />
+                我已知晓该操作具有较高风险，并确认继续
+              </label>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-slate-800 border border-slate-700 rounded-lg p-3">
+                  <div className="text-xs text-slate-500 mb-2">1) 图形验证码</div>
+                  <div className="flex items-center gap-2">
+                    <div className="px-3 py-1.5 rounded bg-slate-900 border border-slate-700 font-mono text-sm tracking-wider text-white">{captcha}</div>
+                    <button className="text-xs text-primary" onClick={() => setCaptcha(randomCaptcha())}>刷新</button>
+                  </div>
+                  <input
+                    value={captchaInput}
+                    onChange={(e) => setCaptchaInput(e.target.value)}
+                    className="mt-2 w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                    placeholder="输入验证码"
+                  />
+                </div>
+
+                <div className="bg-slate-800 border border-slate-700 rounded-lg p-3">
+                  <div className="text-xs text-slate-500 mb-2">2) 数学题</div>
+                  <div className="text-white text-sm">{mathA} + {mathB} = ?</div>
+                  <input
+                    value={mathInput}
+                    onChange={(e) => setMathInput(e.target.value.replace(/[^\d-]/g, ''))}
+                    className="mt-2 w-full bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                    placeholder="输入答案"
+                  />
+                </div>
+              </div>
+
+              <div className="bg-slate-800 border border-slate-700 rounded-lg p-3">
+                <div className="text-xs text-slate-500 mb-2">3) 邮箱验证码（{EXECUTION_EMAIL}）</div>
+                <div className="flex items-center gap-2">
+                  <button
+                    className="px-3 py-2 text-xs rounded bg-primary text-white hover:bg-blue-600 disabled:opacity-50"
+                    onClick={sendEmailVerificationCode}
+                    disabled={sendingCode}
+                  >
+                    {sendingCode ? '发送中...' : '发送验证码'}
+                  </button>
+                  <input
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value.replace(/[^\d]/g, ''))}
+                    className="flex-1 bg-slate-900 border border-slate-700 rounded px-3 py-2 text-sm text-white"
+                    placeholder="输入6位邮箱验证码"
+                  />
+                </div>
+              </div>
+
+              {executionError ? <div className="text-xs text-danger">{executionError}</div> : null}
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-700 flex justify-end gap-2">
+              <button
+                className="px-4 py-2 rounded border border-slate-700 text-sm text-slate-300 hover:bg-slate-800"
+                onClick={() => setPendingExecution(null)}
+              >
+                取消
+              </button>
+              <button
+                className="px-4 py-2 rounded bg-danger text-white text-sm hover:bg-red-600 disabled:opacity-50"
+                onClick={confirmExecution}
+                disabled={executingStrategy}
+              >
+                {executingStrategy ? '执行中...' : '确认执行'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       <aside className="w-80 bg-surface rounded-xl border border-slate-700 hidden 2xl:flex flex-col">
         <div className="p-5 border-b border-slate-700">

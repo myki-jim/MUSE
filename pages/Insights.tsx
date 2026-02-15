@@ -1,18 +1,124 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { RefreshCw, TrendingUp, FileText, Share2, PlusSquare, Download, Eye } from 'lucide-react';
+import { RefreshCw, TrendingUp, FileText, Share2, PlusSquare, Download, Eye, BrainCircuit } from 'lucide-react';
 import { fetchGeneralNews, fetchQuotes, NewsItem } from '../services/finnhub';
+import { chatWithSiliconFlow, isAiConfigured, streamChatWithSiliconFlow } from '../services/ai';
+import { getCachedNews, syncNewsCache } from '../services/newsCache';
+import StreamParagraph from '../components/StreamParagraph';
+
+interface InsightStep {
+  step: string;
+  evidence: string;
+  impact: string;
+}
+
+interface InsightAction {
+  action: string;
+  trigger: string;
+}
+
+interface LlmInsight {
+  summary: string;
+  confidence: number;
+  chain: InsightStep[];
+  actions: InsightAction[];
+  risks: string[];
+  references: Array<{ source: string; quote: string }>;
+}
+
+interface InsightStreamState {
+  newsId: number | null;
+  status: string;
+  reasoning: string;
+  content: string;
+  chunkCount: number;
+}
+
+const INSIGHT_PROMPT = `你是实时投研分析师。请基于输入新闻、相关新闻原文片段、相关标的实时涨跌，输出严格JSON：
+{
+  "summary":"string",
+  "confidence": number,
+  "chain":[
+    {"step":"string","evidence":"string","impact":"string"}
+  ],
+  "actions":[
+    {"action":"string","trigger":"string"}
+  ],
+  "risks":["string"],
+  "references":[
+    {"source":"string","quote":"string"}
+  ]
+}
+要求：
+1) 全中文，禁止编造输入不存在的事实；
+2) chain 至少 4 条；
+3) actions 至少 3 条，每条必须有 trigger；
+4) confidence 在 0-100；
+5) references 至少 2 条，quote 只能来自输入的新闻摘要/正文片段；
+6) 输出仅JSON。`;
+
+const extractJson = (text: string): LlmInsight | null => {
+  const parse = (s: string) => {
+    try {
+      return JSON.parse(s) as LlmInsight;
+    } catch {
+      return null;
+    }
+  };
+  const direct = parse(text.trim());
+  if (direct) return direct;
+  const fenced = text.match(/```json\s*([\s\S]*?)\s*```/i)?.[1];
+  if (fenced) return parse(fenced.trim());
+  const s = text.indexOf('{');
+  const e = text.lastIndexOf('}');
+  if (s !== -1 && e > s) return parse(text.slice(s, e + 1));
+  return null;
+};
+
+const fallbackInsight = (news: NewsItem, quotes: Record<string, { dp: number }>, references: Array<{ source: string; quote: string }>): LlmInsight => {
+  const symbols = Object.keys(quotes);
+  const top = symbols
+    .map((s) => ({ symbol: s, dp: quotes[s]?.dp ?? 0 }))
+    .sort((a, b) => Math.abs(b.dp) - Math.abs(a.dp))[0];
+  return {
+    summary: `${news.source} 事件已触发相关资产波动，需结合仓位与风险预算跟踪二次扩散。`,
+    confidence: 68,
+    chain: [
+      { step: '事件识别', evidence: news.headline, impact: '形成初始信息冲击' },
+      { step: '标的映射', evidence: symbols.join(', ') || '无明确相关标的', impact: '影响范围初步确定' },
+      { step: '价格反馈', evidence: top ? `${top.symbol} 当日变动 ${top.dp.toFixed(2)}%` : '暂无显著价格反馈', impact: '市场已给出方向性反应' },
+      { step: '执行结论', evidence: news.summary || '摘要不足', impact: '建议进入观察+条件触发执行' },
+    ],
+    actions: [
+      { action: '提高事件相关标的监控频率', trigger: '相关标的单日波动超过2%' },
+      { action: '收缩高波动仓位', trigger: '事件负面扩散且组合回撤超过阈值' },
+      { action: '保留增配弹性', trigger: '二次确认利好并放量突破关键位' },
+    ],
+    risks: ['信息不完整风险', '事件反转风险', '跨市场联动风险'],
+    references,
+  };
+};
 
 const Insights = () => {
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<NewsItem[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
   const [relatedQuotes, setRelatedQuotes] = useState<Record<string, { dp: number }>>({});
+  const [insightMap, setInsightMap] = useState<Record<number, LlmInsight>>({});
+  const [insightLoading, setInsightLoading] = useState(false);
+  const [streamState, setStreamState] = useState<InsightStreamState>({
+    newsId: null,
+    status: '',
+    reasoning: '',
+    content: '',
+    chunkCount: 0,
+  });
 
   const active = useMemo(() => items.find((i) => i.id === activeId) || items[0], [items, activeId]);
 
   const load = async () => {
     setLoading(true);
-    const news = await fetchGeneralNews(15);
+    await syncNewsCache({ maxContentFetch: 8 });
+    const news = await fetchGeneralNews(20);
     setItems(news);
     setActiveId(news[0]?.id ?? null);
     setLoading(false);
@@ -22,30 +128,131 @@ const Insights = () => {
     load();
   }, []);
 
-  useEffect(() => {
-    if (!active) return;
-    const symbols = (active.related || '')
-      .split(',')
-      .map((s) => s.trim().toUpperCase())
-      .filter(Boolean)
-      .slice(0, 4);
-    if (!symbols.length) return;
-
-    fetchQuotes(symbols, 70).then((quotes) => {
-      const out: Record<string, { dp: number }> = {};
-      symbols.forEach((s) => {
-        out[s] = { dp: quotes[s]?.dp ?? 0 };
-      });
-      setRelatedQuotes(out);
-    });
-  }, [active?.id]);
-
   const formatTime = (unix: number) => {
     const d = new Date(unix * 1000);
     return `${d.getMonth() + 1}月${d.getDate()}日 ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
 
+  useEffect(() => {
+    const run = async () => {
+      if (!active) return;
+      const symbols = (active.related || '')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 6);
+      const quotesRaw = symbols.length ? await fetchQuotes(symbols, 60) : {};
+      const quoteMap: Record<string, { dp: number }> = {};
+      symbols.forEach((s) => {
+        quoteMap[s] = { dp: quotesRaw[s]?.dp ?? 0 };
+      });
+      setRelatedQuotes(quoteMap);
+
+      if (insightMap[active.id]) return;
+      setInsightLoading(true);
+
+      const cache = getCachedNews();
+      const relatedSnippets = cache
+        .filter((n) => {
+          const text = `${n.headline} ${n.summary} ${n.content || ''}`.toUpperCase();
+          return symbols.some((s) => text.includes(s)) || n.source === active.source;
+        })
+        .slice(0, 6)
+        .map((n) => ({
+          source: n.source,
+          quote: (n.content || n.summary || n.headline || '').slice(0, 180),
+          url: n.url,
+        }));
+
+      const references = relatedSnippets.slice(0, 3).map((r) => ({ source: r.source, quote: r.quote }));
+
+      if (!isAiConfigured()) {
+        setInsightMap((prev) => ({ ...prev, [active.id]: fallbackInsight(active, quoteMap, references) }));
+        setInsightLoading(false);
+        return;
+      }
+
+      try {
+        const input = {
+          news: {
+            source: active.source,
+            headline: active.headline,
+            summary: active.summary,
+            url: active.url,
+            datetime: active.datetime,
+          },
+          related_symbols_quotes: quoteMap,
+          news_snippets: relatedSnippets,
+        };
+        setStreamState({
+          newsId: active.id,
+          status: '正在向模型发送实时上下文...',
+          reasoning: '',
+          content: '',
+          chunkCount: 0,
+        });
+
+        let rawContent = '';
+        try {
+          const streamed = await streamChatWithSiliconFlow(
+            [
+              { role: 'system', content: INSIGHT_PROMPT },
+              { role: 'user', content: `请生成线索链条分析：${JSON.stringify(input)}` },
+            ],
+            {
+              onReasoningChunk: (chunk) => {
+                setStreamState((prev) => ({
+                  ...prev,
+                  status: `LLM 正在推理中 · 已接收 ${prev.chunkCount + 1} 个片段`,
+                  chunkCount: prev.chunkCount + 1,
+                  reasoning: prev.reasoning + chunk,
+                }));
+              },
+              onContentChunk: (chunk) => {
+                setStreamState((prev) => ({
+                  ...prev,
+                  status: `LLM 正在组织链条 · 已接收 ${prev.chunkCount + 1} 个片段`,
+                  chunkCount: prev.chunkCount + 1,
+                  content: prev.content + chunk,
+                }));
+              },
+            },
+          );
+          rawContent = streamed.content || '';
+        } catch {
+          setStreamState((prev) => ({ ...prev, status: '流式回退中，获取完整结果...' }));
+          const resp = await chatWithSiliconFlow([
+            { role: 'system', content: INSIGHT_PROMPT },
+            { role: 'user', content: `请生成线索链条分析：${JSON.stringify(input)}` },
+          ]);
+          rawContent = resp.content || '';
+        }
+
+        setStreamState((prev) => ({ ...prev, status: '正在解析结构化结果...' }));
+        const parsed = extractJson(rawContent);
+        const safe = parsed || fallbackInsight(active, quoteMap, references);
+        setInsightMap((prev) => ({
+          ...prev,
+          [active.id]: {
+            ...safe,
+            confidence: Math.max(0, Math.min(100, Number(safe.confidence || 0))),
+            chain: (safe.chain || []).slice(0, 8),
+            actions: (safe.actions || []).slice(0, 5),
+            references: (safe.references || references).slice(0, 4),
+          },
+        }));
+        setStreamState((prev) => ({ ...prev, status: '链条生成完成' }));
+      } catch {
+        setInsightMap((prev) => ({ ...prev, [active.id]: fallbackInsight(active, quoteMap, references) }));
+      } finally {
+        setInsightLoading(false);
+      }
+    };
+    run();
+  }, [active?.id]);
+
   const relatedSymbols = Object.keys(relatedQuotes);
+  const activeInsight = active ? insightMap[active.id] : null;
 
   return (
     <div className="space-y-6 max-w-[1600px] mx-auto">
@@ -57,7 +264,7 @@ const Insights = () => {
             <span className="text-white">实时洞察</span>
           </div>
           <h1 className="text-white text-3xl font-black leading-tight tracking-tight">实时智能洞察 (Real-time Insights)</h1>
-          <p className="text-slate-400 text-sm">全球市场事件抓取与影响映射（实时）</p>
+          <p className="text-slate-400 text-sm">新闻事件 → 线索链条 → 执行动作（LLM实时生成）</p>
         </div>
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 bg-accent/10 text-accent px-3 py-1.5 rounded-full text-xs font-bold uppercase tracking-wider animate-pulse">
@@ -121,58 +328,82 @@ const Insights = () => {
                 </div>
 
                 <div className="mb-8">
-                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-4">影响路径可视化 (Impact Path)</h4>
-                  <div className="bg-slate-900/50 rounded-xl border border-slate-700 h-64 relative overflow-hidden flex items-center justify-center">
-                    <div className="relative w-full h-full max-w-2xl mx-auto flex items-center justify-center">
-                      <div className="absolute left-10 top-1/2 -translate-y-1/2">
-                        <div className="bg-slate-800 border border-slate-600 p-3 rounded-lg text-center w-28">
-                          <div className="text-white font-bold">{relatedSymbols[0] || 'N/A'}</div>
-                          <div className="text-accent text-xs font-bold">{relatedSymbols[0] ? `${relatedQuotes[relatedSymbols[0]].dp.toFixed(2)}%` : '--'}</div>
+                  <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-4">线索链条 (LLM Chain)</h4>
+                  <div className="bg-slate-900/50 rounded-xl border border-slate-700 p-4 space-y-3">
+                    {insightLoading ? (
+                      <div className="space-y-3">
+                        <div className="text-slate-400 text-sm flex items-center gap-2"><RefreshCw size={14} className="animate-spin" /> {streamState.status || '正在生成线索链条...'}</div>
+                        <div className="rounded-lg border border-slate-700 bg-slate-800/40 p-3">
+                          <div className="text-[11px] text-slate-500 mb-2">思考过程（流式）</div>
+                          {streamState.reasoning ? (
+                            <StreamParagraph text={streamState.reasoning} isStreaming className="m-0 text-xs text-slate-300 whitespace-pre-wrap" />
+                          ) : (
+                            <div className="text-xs text-slate-500">等待推理片段...</div>
+                          )}
+                        </div>
+                        <div className="rounded-lg border border-slate-700 bg-slate-800/40 p-3">
+                          <div className="text-[11px] text-slate-500 mb-2">正文输出（流式）</div>
+                          {streamState.content ? (
+                            <StreamParagraph text={streamState.content} isStreaming className="m-0 text-xs text-slate-300 whitespace-pre-wrap" />
+                          ) : (
+                            <div className="text-xs text-slate-500">等待正文片段...</div>
+                          )}
                         </div>
                       </div>
-
-                      <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-10">
-                        <div className="bg-primary p-5 rounded-xl text-center shadow-xl shadow-primary/30 w-44">
-                          <div className="text-white font-black text-base">核心事件</div>
-                          <div className="text-white/80 text-xs mt-1 line-clamp-2">{active.source}</div>
+                    ) : activeInsight ? (
+                      <>
+                        <div className="flex items-center justify-between">
+                          <div className="text-sm text-slate-200 flex items-center gap-2"><BrainCircuit size={15} className="text-primary" /> {activeInsight.summary}</div>
+                          <div className="text-xs text-primary font-bold">置信度 {activeInsight.confidence}%</div>
                         </div>
-                      </div>
-
-                      <div className="absolute right-10 top-[20%]">
-                        <div className="bg-slate-800 border border-slate-600 p-3 rounded-lg text-center w-28">
-                          <div className="text-white font-bold">{relatedSymbols[1] || 'N/A'}</div>
-                          <div className="text-accent text-xs font-bold">{relatedSymbols[1] ? `${relatedQuotes[relatedSymbols[1]].dp.toFixed(2)}%` : '--'}</div>
+                        <div className="space-y-2">
+                          {activeInsight.chain.map((c, idx) => (
+                            <div key={`${idx}-${c.step}`} className="rounded-lg border border-slate-700 bg-slate-800/40 p-3">
+                              <div className="text-xs text-primary font-bold mb-1">链条 {idx + 1} · {c.step}</div>
+                              <div className="text-xs text-slate-300">证据：{c.evidence}</div>
+                              <div className="text-xs text-slate-400 mt-1">影响：{c.impact}</div>
+                            </div>
+                          ))}
                         </div>
-                      </div>
-
-                      <div className="absolute right-10 bottom-[20%]">
-                        <div className="bg-slate-800 border border-slate-600 p-3 rounded-lg text-center w-28">
-                          <div className="text-white font-bold">{relatedSymbols[2] || 'N/A'}</div>
-                          <div className="text-slate-400 text-xs font-bold">{relatedSymbols[2] ? `${relatedQuotes[relatedSymbols[2]].dp.toFixed(2)}%` : '--'}</div>
-                        </div>
-                      </div>
-                    </div>
+                      </>
+                    ) : (
+                      <div className="text-slate-500 text-sm">暂无链条</div>
+                    )}
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                   <div className="space-y-4">
-                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest">执行摘要 (Executive Summary)</h4>
-                    <p className="text-slate-300 text-sm leading-relaxed">{active.summary || '暂无摘要内容'}</p>
+                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest">执行建议 (LLM Actions)</h4>
+                    <div className="space-y-2">
+                      {(activeInsight?.actions || []).map((a, idx) => (
+                        <div key={`${idx}-${a.action}`} className="rounded-lg border border-slate-700 bg-slate-900 p-3">
+                          <div className="text-sm text-white">{a.action}</div>
+                          <div className="text-xs text-slate-500 mt-1">触发条件：{a.trigger}</div>
+                        </div>
+                      ))}
+                      {!activeInsight?.actions?.length ? <div className="text-slate-500 text-sm">暂无动作建议</div> : null}
+                    </div>
                     <div className="flex gap-4 mt-2">
                       <div className="bg-slate-900 border border-slate-700 p-3 rounded-lg flex-1">
                         <div className="text-[10px] text-slate-500 uppercase font-bold">相关标的数</div>
                         <div className="text-white font-bold">{relatedSymbols.length || 0}</div>
                       </div>
                       <div className="bg-slate-900 border border-slate-700 p-3 rounded-lg flex-1">
-                        <div className="text-[10px] text-slate-500 uppercase font-bold">确信度分数</div>
-                        <div className="text-primary font-bold">{Math.max(5, Math.min(9.5, 7 + relatedSymbols.length * 0.4)).toFixed(1)}/10</div>
+                        <div className="text-[10px] text-slate-500 uppercase font-bold">风险数</div>
+                        <div className="text-warning font-bold">{activeInsight?.risks?.length || 0}</div>
                       </div>
                     </div>
                   </div>
 
                   <div className="space-y-4">
-                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest">相关链接 (Research)</h4>
+                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest">证据与链接 (Research)</h4>
+                    {(activeInsight?.references || []).map((r, idx) => (
+                      <div key={`${idx}-${r.source}`} className="p-3 bg-slate-800 rounded-lg border border-slate-700">
+                        <p className="text-xs text-white font-semibold">{r.source}</p>
+                        <p className="text-[11px] text-slate-400 mt-1 line-clamp-3">{r.quote}</p>
+                      </div>
+                    ))}
                     <a href={active.url} target="_blank" rel="noopener noreferrer" className="flex items-center justify-between p-3 bg-slate-800 hover:bg-slate-700 transition-colors rounded-lg border border-slate-700 cursor-pointer group">
                       <div className="flex items-center gap-3">
                         <FileText size={18} className="text-danger" />
